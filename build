@@ -1,7 +1,7 @@
 #!/bin/bash
 
 NAME="plurios-plymouth-theme-spinner"
-VERSION="0.1"
+VERSION="1.0.0"
 ARCH="all"
 DIR_PACKAGE="${NAME}_${VERSION}_${ARCH}"
 
