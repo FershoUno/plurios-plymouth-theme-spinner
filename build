@@ -1,28 +1,331 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-NAME="plurios-plymouth-theme-spinner"
-VERSION="1.0.0"
-ARCH="all"
-DIR_PACKAGE="${NAME}_${VERSION}_${ARCH}"
+readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly REPO_ROOT="$SCRIPT_DIR"
 
-rm -rf $NAME*
-if ls *.deb >/dev/null 2>&1
-then
-  rm -f *.deb
-fi
+readonly PACKAGE_NAME="plurios-plymouth-theme-spinner"
+readonly PACKAGE_VERSION="1.0.0"
+readonly PACKAGE_ARCH="all"
 
-mkdir $DIR_PACKAGE
-cp -r DEBIAN/ $DIR_PACKAGE/
-cp -r usr $DIR_PACKAGE/
+readonly IMAGE_NAME="${PACKAGE_NAME}-builder"
+readonly IMAGE_TAG="ubuntu24.04"
+readonly IMAGE_REF="${IMAGE_NAME}:${IMAGE_TAG}"
+readonly DOCKERFILE="${REPO_ROOT}/Dockerfile"
+readonly CONTAINER_WORKDIR="/work"
 
-SIZE=$(du -ks  --exclude=DEBIAN $DIR_PACKAGE/ | awk '{print $1}')
+BUILD_MODE="${BUILD_MODE:-container}"
+CONTAINER_ENGINE="${CONTAINER_ENGINE:-auto}"
+REBUILD_IMAGE="${REBUILD_IMAGE:-0}"
 
-sed -i "s/CHANGE_NAME/$NAME/g" $DIR_PACKAGE/DEBIAN/control
-sed -i "s/CHANGE_VERSION/$VERSION/g" $DIR_PACKAGE/DEBIAN/control
-sed -i "s/CHANGE_SIZE/$SIZE/g" $DIR_PACKAGE/DEBIAN/control
+STAGING_DIR=""
 
-chmod 755 $DIR_PACKAGE/DEBIAN/{postinst,postrm,prerm}
-chown -R root:root $DIR_PACKAGE/
+log() {
+  printf '[%s] %s\n' "$SCRIPT_NAME" "$*"
+}
 
-dpkg-deb --build $DIR_PACKAGE/
+warn() {
+  printf '[%s] Advertencia: %s\n' "$SCRIPT_NAME" "$*" >&2
+}
 
+die() {
+  printf '[%s] Error: %s\n' "$SCRIPT_NAME" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Uso: $SCRIPT_NAME [--native] [--rebuild-image] [--help]
+
+Genera el paquete Debian (.deb) del tema Plymouth.
+
+Opciones:
+  --native          Construye el paquete localmente (requiere dpkg-deb).
+  --rebuild-image   Fuerza la reconstrucción de la imagen de compilación.
+  -h, --help        Muestra esta ayuda.
+
+Variables de entorno:
+  CONTAINER_ENGINE  Motor de contenedores: auto (por defecto), docker o podman.
+  BUILD_MODE        Modo de construcción: container (por defecto) o native.
+  REBUILD_IMAGE     Si vale 1, reconstruye la imagen de compilación.
+
+Ejemplos:
+  ./build
+  CONTAINER_ENGINE=docker ./build
+  CONTAINER_ENGINE=podman ./build
+  REBUILD_IMAGE=1 ./build
+  ./build --native
+EOF
+}
+
+cleanup() {
+  local status=$?
+  if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then
+    rm -rf -- "$STAGING_DIR"
+  fi
+  if [[ $status -ne 0 ]]; then
+    warn "La construcción falló (código de salida: $status)."
+  fi
+  exit "$status"
+}
+
+trap cleanup EXIT
+
+require_command() {
+  local cmd="$1"
+  local hint="${2:-}"
+  if ! command -v -- "$cmd" >/dev/null 2>&1; then
+    if [[ -n "$hint" ]]; then
+      die "No se encontró el comando requerido '$cmd'. $hint"
+    fi
+    die "No se encontró el comando requerido '$cmd'."
+  fi
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --native)
+        BUILD_MODE="native"
+        ;;
+      --container)
+        BUILD_MODE="container"
+        ;;
+      --rebuild-image)
+        REBUILD_IMAGE="1"
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Argumento no reconocido: $1 (use --help para ver las opciones)"
+        ;;
+    esac
+    shift
+  done
+
+  case "$BUILD_MODE" in
+    container|native) ;;
+    *) die "BUILD_MODE inválido: '$BUILD_MODE' (valores permitidos: container, native)" ;;
+  esac
+
+  case "$CONTAINER_ENGINE" in
+    auto|docker|podman) ;;
+    *) die "CONTAINER_ENGINE inválido: '$CONTAINER_ENGINE' (valores permitidos: auto, docker, podman)" ;;
+  esac
+
+  case "$REBUILD_IMAGE" in
+    0|1) ;;
+    true|TRUE|yes|YES) REBUILD_IMAGE="1" ;;
+    false|FALSE|no|NO) REBUILD_IMAGE="0" ;;
+    *) die "REBUILD_IMAGE inválido: '$REBUILD_IMAGE' (use 0 o 1)" ;;
+  esac
+}
+
+validate_source() {
+  local required_file
+  for required_file in \
+    "$REPO_ROOT/DEBIAN/control" \
+    "$REPO_ROOT/DEBIAN/postinst" \
+    "$REPO_ROOT/DEBIAN/postrm" \
+    "$REPO_ROOT/DEBIAN/prerm"; do
+    [[ -f "$required_file" ]] || die "Falta el archivo requerido: $required_file"
+  done
+
+  [[ -d "$REPO_ROOT/usr" ]] || die "Falta el directorio requerido: $REPO_ROOT/usr"
+}
+
+engine_available() {
+  local engine="$1"
+  command -v -- "$engine" >/dev/null 2>&1 || return 1
+  "$engine" info >/dev/null 2>&1
+}
+
+detect_engine() {
+  local engine=""
+
+  if [[ "$CONTAINER_ENGINE" != "auto" ]]; then
+    if ! command -v -- "$CONTAINER_ENGINE" >/dev/null 2>&1; then
+      die "El motor '$CONTAINER_ENGINE' no está instalado o no está en PATH."
+    fi
+    if ! "$CONTAINER_ENGINE" info >/dev/null 2>&1; then
+      die "El motor '$CONTAINER_ENGINE' está instalado pero no puede ejecutarse correctamente."
+    fi
+    printf '%s\n' "$CONTAINER_ENGINE"
+    return 0
+  fi
+
+  if engine_available docker; then
+    engine="docker"
+  elif engine_available podman; then
+    engine="podman"
+  fi
+
+  if [[ -z "$engine" ]]; then
+    die "No se encontró Docker ni Podman disponible. Instale Docker o Podman, o ejecute '$SCRIPT_NAME --native' si dpkg-deb está instalado."
+  fi
+
+  printf '%s\n' "$engine"
+}
+
+image_exists() {
+  local engine="$1"
+  "$engine" image inspect "$IMAGE_REF" >/dev/null 2>&1
+}
+
+build_builder_image() {
+  local engine="$1"
+  local -a build_cmd
+
+  [[ -f "$DOCKERFILE" ]] || die "No se encontró el Dockerfile del entorno de compilación: $DOCKERFILE"
+
+  log "Construyendo imagen de compilación: $IMAGE_REF"
+  build_cmd=("$engine" build --tag "$IMAGE_REF" --file "$DOCKERFILE")
+  if [[ "$REBUILD_IMAGE" == "1" ]]; then
+    build_cmd+=(--no-cache)
+  fi
+  build_cmd+=("$REPO_ROOT")
+
+  "${build_cmd[@]}"
+
+  if ! image_exists "$engine"; then
+    die "La construcción de la imagen terminó sin producir la imagen esperada: $IMAGE_REF"
+  fi
+
+  log "Imagen lista: $IMAGE_REF"
+}
+
+ensure_builder_image() {
+  local engine="$1"
+
+  if [[ "$REBUILD_IMAGE" == "1" ]]; then
+    log "REBUILD_IMAGE=1: se forzará la reconstrucción de la imagen."
+    build_builder_image "$engine"
+    return 0
+  fi
+
+  if image_exists "$engine"; then
+    log "Reutilizando imagen existente: $IMAGE_REF"
+    return 0
+  fi
+
+  log "La imagen no existe localmente: $IMAGE_REF"
+  build_builder_image "$engine"
+}
+
+build_package() {
+  local output_dir="$1"
+  local output_deb="$output_dir/${PACKAGE_NAME}_${PACKAGE_VERSION}_${PACKAGE_ARCH}.deb"
+  local installed_size
+
+  require_command dpkg-deb "Instale el paquete 'dpkg' o ejecute la construcción en contenedor."
+  require_command du
+  require_command awk
+  require_command sed
+  require_command cp
+  require_command find
+
+  validate_source
+
+  STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${PACKAGE_NAME}.XXXXXX")"
+
+  log "Preparando estructura temporal del paquete..."
+  cp -a -- "$REPO_ROOT/DEBIAN" "$STAGING_DIR/DEBIAN"
+  cp -a -- "$REPO_ROOT/usr" "$STAGING_DIR/usr"
+
+  installed_size="$(du -ks --exclude=DEBIAN "$STAGING_DIR" | awk '{print $1}')"
+  [[ -n "$installed_size" ]] || die "No se pudo calcular Installed-Size."
+
+  sed -i \
+    -e "s/CHANGE_NAME/${PACKAGE_NAME}/g" \
+    -e "s/CHANGE_VERSION/${PACKAGE_VERSION}/g" \
+    -e "s/CHANGE_SIZE/${installed_size}/g" \
+    "$STAGING_DIR/DEBIAN/control"
+
+  chmod 0755 -- \
+    "$STAGING_DIR/DEBIAN/postinst" \
+    "$STAGING_DIR/DEBIAN/postrm" \
+    "$STAGING_DIR/DEBIAN/prerm"
+
+  chmod 0755 -- "$STAGING_DIR"
+  find "$STAGING_DIR/DEBIAN" -type d -exec chmod 0755 {} +
+  find "$STAGING_DIR/usr" -type d -exec chmod 0755 {} +
+  find "$STAGING_DIR/usr" -type f -exec chmod 0644 {} +
+
+  if [[ -f "$output_deb" ]]; then
+    log "Eliminando paquete previo: $(basename -- "$output_deb")"
+    rm -f -- "$output_deb"
+  fi
+
+  log "Construyendo paquete: $(basename -- "$output_deb")"
+  if dpkg-deb --help 2>/dev/null | grep -q -- '--root-owner-group'; then
+    dpkg-deb --build --root-owner-group "$STAGING_DIR" "$output_deb"
+  else
+    warn "dpkg-deb no soporta --root-owner-group; se usará el propietario actual."
+    dpkg-deb --build "$STAGING_DIR" "$output_deb"
+  fi
+
+  [[ -f "$output_deb" ]] || die "No se generó el archivo .deb esperado: $output_deb"
+  [[ -s "$output_deb" ]] || die "El archivo .deb generado está vacío: $output_deb"
+
+  rm -rf -- "$STAGING_DIR"
+  STAGING_DIR=""
+
+  log "Paquete generado en: $output_deb"
+}
+
+run_container_build() {
+  local engine="$1"
+  local -a run_cmd
+  local output_deb="$REPO_ROOT/${PACKAGE_NAME}_${PACKAGE_VERSION}_${PACKAGE_ARCH}.deb"
+
+  log "Usando motor de contenedores: $engine"
+  log "Usando imagen de compilación: $IMAGE_REF"
+
+  run_cmd=("$engine" run --rm)
+
+  case "$engine" in
+    docker)
+      run_cmd+=(--user "$(id -u):$(id -g)")
+      ;;
+    podman)
+      if [[ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || echo 'false')" != "true" ]]; then
+        run_cmd+=(--user "$(id -u):$(id -g)")
+      fi
+      ;;
+  esac
+
+  run_cmd+=(
+    --workdir "$CONTAINER_WORKDIR"
+    --mount "type=bind,src=${REPO_ROOT},dst=${CONTAINER_WORKDIR}"
+    --env "BUILD_MODE=native"
+    "$IMAGE_REF"
+    bash "${CONTAINER_WORKDIR}/${SCRIPT_NAME}" --native
+  )
+
+  log "Iniciando construcción dentro del contenedor..."
+  "${run_cmd[@]}"
+
+  [[ -f "$output_deb" ]] || die "La construcción en contenedor terminó sin producir el .deb esperado."
+  log "Paquete disponible en: $output_deb"
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "$BUILD_MODE" == "native" ]]; then
+    log "Modo de construcción: nativo"
+    build_package "$REPO_ROOT"
+    return 0
+  fi
+
+  log "Modo de construcción: contenedor"
+  local engine
+  engine="$(detect_engine)"
+  ensure_builder_image "$engine"
+  run_container_build "$engine"
+}
+
+main "$@"
